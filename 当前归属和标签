@@ -1,0 +1,123 @@
+import requests
+import json
+import time
+from typing import Dict, Optional, List
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import logging
+
+# ==================== 配置区 ====================
+API_KEY = "fe2fadbb-79c7-4c06-a9e6-f5a934e673b6"           # ← 替换成你真实的 Arkham API Key
+BASE_URL = "https://api.arkm.com"  # 生产环境正确根地址（注意不是 api.arkm.com）
+
+# 你的 34 个 BTC 地址（请全部替换成真实的 base58 格式地址）
+BTC_ADDRESSES: List[str] = [
+    "3Pja5FPK1wFB9LkWWJai8XYL1qjbqqT9Ye",  # 示例：中本聪创世地址
+       # 示例
+    # 请在这里粘贴你的剩余 32 个真实 BTC 地址...
+    # 总共保持 34 个
+]
+
+# 控制并发（Arkham 标准限速 ≈20 req/s，保守一点）
+MAX_WORKERS = 8             # 建议 5~10，根据你的 API tier 调整
+DELAY_BETWEEN_REQUESTS = 0.3  # 秒，防止突发触发 rate limit
+
+# 输出文件
+OUTPUT_FILE = "btc_addresses_enriched_intelligence.json"
+# ================================================
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+def get_enriched_intelligence(address: str) -> Optional[Dict]:
+    """
+    调用 /intelligence/address_enriched/{address} 接口，指定 chain=bitcoin
+    """
+    url = f"{BASE_URL}/intelligence/address_enriched/{address}"
+    headers = {
+        "API-Key": API_KEY,
+        "Accept": "application/json"
+    }
+    params = {
+        "chain": "bitcoin",
+        "includeTags": "true",
+        "includeEntityPredictions": "true",
+        "includeClusters": "true"
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=15)
+        
+        if response.status_code == 200:
+            return response.json()
+        
+        elif response.status_code == 429:
+            logging.warning(f"Rate limit hit for {address}. Waiting 10s...")
+            time.sleep(10)
+            return get_enriched_intelligence(address)  # 递归重试（最多一次）
+        
+        elif response.status_code in (400, 404):
+            logging.error(f"Invalid request or address not found: {address} → {response.text}")
+            return {"error": response.text, "status": response.status_code}
+        
+        else:
+            logging.error(f"Unexpected status {response.status_code} for {address}: {response.text}")
+            return None
+            
+    except requests.exceptions.RequestException as e:
+        logging.error(f"Request failed for {address}: {e}")
+        return None
+
+
+def process_address(address: str) -> tuple[str, Optional[Dict]]:
+    """单个地址处理函数（供线程池使用）"""
+    logging.info(f"Processing: {address}")
+    result = get_enriched_intelligence(address)
+    time.sleep(DELAY_BETWEEN_REQUESTS)  # 友好间隔
+    return address, result
+
+
+def main():
+    if not API_KEY or API_KEY == "YOUR_API_KEY_HERE":
+        print("错误：请先在代码中替换 API_KEY 为真实的 Arkham API Key")
+        return
+
+    if len(BTC_ADDRESSES) == 0 or all(addr.startswith("示例") for addr in BTC_ADDRESSES):
+        print("错误：请在 BTC_ADDRESSES 列表中填入真实的 34 个 BTC 地址")
+        return
+
+    results: Dict[str, Dict] = {}
+    failed: List[str] = []
+
+    print(f"开始处理 {len(BTC_ADDRESSES)} 个 BTC 地址...\n")
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_to_addr = {executor.submit(process_address, addr): addr for addr in BTC_ADDRESSES}
+        
+        for future in as_completed(future_to_addr):
+            addr = future_to_addr[future]
+            try:
+                addr, data = future.result()
+                if data:
+                    results[addr] = data
+                else:
+                    failed.append(addr)
+            except Exception as exc:
+                logging.error(f"{addr} generated an exception: {exc}")
+                failed.append(addr)
+
+    # 保存结果
+    with open(OUTPUT_FILE, 'w', encoding='utf-8') as f:
+        json.dump(results, f, ensure_ascii=False, indent=2, default=str)
+
+    print("\n" + "="*60)
+    print(f"完成！成功处理 {len(results)} / {len(BTC_ADDRESSES)} 个地址")
+    print(f"失败/异常地址数量：{len(failed)}")
+    if failed:
+        print("失败地址：")
+        for a in failed:
+            print(f"  • {a}")
+    print(f"完整结果已保存至：{OUTPUT_FILE}")
+    print("="*60)
+
+
+if __name__ == "__main__":
+    main()
